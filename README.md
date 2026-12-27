@@ -74,7 +74,6 @@ Users can query a single manually chosen AI model or broadcast prompts to multip
 ├── index.html                   # HTML entry point & metadata
 ├── metadata.json                # Applet configuration & capabilities
 ├── package.json                 # Project scripts & dependencies
-├── push_to_github.sh            # Helper script for authenticated Git push
 ├── server.ts                    # Express backend + Vite middleware + API routes
 ├── tsconfig.json                # TypeScript compiler configuration
 ├── vite.config.ts               # Vite + React + Tailwind configuration
@@ -139,8 +138,8 @@ Users can query a single manually chosen AI model or broadcast prompts to multip
 
 ### 1. Clone and Install Dependencies
 ```bash
-git clone <YOUR_GITHUB_REPOSITORY_URL>
-cd <YOUR_REPOSITORY_FOLDER>
+git clone https://github.com/nithin-reddy2118/ai-collaboration-platform.git
+cd ai-collaboration-platform
 npm install
 ```
 
@@ -230,6 +229,19 @@ MULTIPLAYER AI runs as a unified Node.js/Express application serving both `/api/
    npm start
    ```
    Ensure the container or host has write permission for `.data/` if using the built-in JSON persistence layer, or mount a persistent volume at `.data/`.
+
+---
+
+## Screenshots & Demo
+
+Live demo link and screenshots will be added soon.
+
+---
+
+## Contributors
+
+- **Nithin Reddy** ([@nithin-reddy2118](https://github.com/nithin-reddy2118))
+- **Collaborators:** [@CHANDU029](https://github.com/CHANDU029), [@adityapattar5891-create](https://github.com/adityapattar5891-create)
 
 ---
 
