@@ -2,9 +2,15 @@
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
-import { createServer as createViteServer } from 'vite';
 import { GoogleGenAI } from '@google/genai';
 import { PROVIDER_PRESETS, buildCatalogModels } from './src/services/providerCatalog.ts';
+import { getAuthStore } from './src/server/db.ts';
+import {
+  requestOtp,
+  verifyOtp,
+  logLoginEvent,
+  getRecentLoginLogs,
+} from './src/services/otpService.ts';
 import type {
   ProviderConnection,
   ModelInfo,
@@ -517,25 +523,119 @@ app.post('/api/auth/switch-user', (req, res) => {
   res.json({ user: currentUser });
 });
 
-app.post('/api/auth/login', (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
+function getRequestMeta(req: express.Request) {
+  const forwarded = req.headers['x-forwarded-for'];
+  const forwardedIp = Array.isArray(forwarded)
+    ? forwarded[0]
+    : typeof forwarded === 'string'
+    ? forwarded.split(',')[0]?.trim()
+    : '';
+  return {
+    ipAddress: forwardedIp || req.socket?.remoteAddress || req.ip || 'unknown',
+    userAgent: String(req.headers['user-agent'] || 'unknown'),
+  };
+}
+
+function setActiveUserByEmail(email: string, name?: string): User {
   const existing = usersState.find((u) => u.email.toLowerCase() === email);
   if (existing) {
     currentUser = existing;
   } else if (email) {
-    const namePart = email.split('@')[0] || 'Member';
+    const cleanName = (name && name.trim()) || email.split('@')[0] || 'Member';
     currentUser = {
       id: `u_${Date.now()}`,
-      name: namePart,
+      name: cleanName,
       email,
       avatar: '',
       role: 'member',
       status: 'online',
-      initials: namePart.slice(0, 2).toUpperCase(),
+      initials: cleanName.slice(0, 2).toUpperCase(),
     };
     usersState.push(currentUser);
   }
-  res.json({ user: currentUser, success: true });
+  return currentUser;
+}
+
+app.post('/api/auth/request-otp', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!email) {
+    return res.status(400).json({ success: false, error: 'Email is required.' });
+  }
+  try {
+    const result = await requestOtp(email, getRequestMeta(req));
+    logAudit(email, 'request_otp', `OTP sent via Gmail to ${email}`);
+    return res.json(result);
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to send OTP email.';
+    return res.status(500).json({ success: false, error: message });
+  }
+});
+
+app.post('/api/auth/verify-otp', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const otp = String(req.body?.otp ?? req.body?.code ?? '').trim();
+  const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
+  if (!email || !otp) {
+    return res.status(400).json({ success: false, error: 'Email and OTP code are required.' });
+  }
+
+  try {
+    const verification = await verifyOtp(email, otp, getRequestMeta(req));
+    if (!verification.valid) {
+      return res.status(401).json({
+        success: false,
+        status: verification.status,
+        error: verification.error,
+      });
+    }
+
+    const user = setActiveUserByEmail(email, name);
+    logAudit(user.name, 'otp_login', `Verified Gmail OTP login for ${user.email}`);
+    return res.json({ user, success: true, status: verification.status });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to verify OTP.';
+    return res.status(500).json({ success: false, error: message });
+  }
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const rawOtp = req.body?.otp ?? req.body?.code;
+
+  try {
+    if (rawOtp !== undefined) {
+      const verification = await verifyOtp(email, String(rawOtp), getRequestMeta(req));
+      if (!verification.valid) {
+        return res.status(401).json({
+          success: false,
+          status: verification.status,
+          error: verification.error,
+        });
+      }
+      const user = setActiveUserByEmail(email);
+      logAudit(user.name, 'otp_login', `Verified Gmail OTP login for ${user.email}`);
+      return res.json({ user, success: true, status: verification.status });
+    }
+
+    const user = setActiveUserByEmail(email);
+    if (email) {
+      await logLoginEvent(email, 'LOGIN_SUCCESS', getRequestMeta(req));
+    }
+    return res.json({ user, success: true });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Login failed.';
+    return res.status(500).json({ success: false, error: message });
+  }
+});
+
+app.get('/api/admin/login-logs', async (_req, res) => {
+  try {
+    const logs = await getRecentLoginLogs(100);
+    return res.json({ logs });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : 'Failed to load login logs.';
+    return res.status(500).json({ success: false, error: message });
+  }
 });
 
 app.post('/api/auth/signup', (req, res) => {
@@ -1166,12 +1266,19 @@ app.get('/api/dev/build-status', (_req, res) => {
 });
 
 async function startServer() {
+  try {
+    await getAuthStore();
+  } catch (err) {
+    console.error('Failed to initialize auth store:', err);
+  }
+
   if (fs.existsSync(path.join(DIST_DIR, 'index.html'))) {
     app.use(express.static(DIST_DIR));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(DIST_DIR, 'index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1184,7 +1291,12 @@ async function startServer() {
   });
 }
 
-startServer();
+if (!process.env.VERCEL) {
+  startServer();
+}
+
+export { app };
+export default app;
 
 
 

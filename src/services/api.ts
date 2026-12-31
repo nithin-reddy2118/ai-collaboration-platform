@@ -55,6 +55,24 @@ export const api = {
     });
   },
 
+  async requestOtp(email: string): Promise<{ success: boolean; status: 'OTP_SENT'; expiresAt: string }> {
+    return fetchJson('/api/auth/request-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    });
+  },
+
+  async verifyOtp(
+    email: string,
+    otp: string,
+    name?: string
+  ): Promise<{ user: User; success: boolean; status: 'LOGIN_SUCCESS' }> {
+    return fetchJson('/api/auth/verify-otp', {
+      method: 'POST',
+      body: JSON.stringify({ email, otp, ...(name?.trim() ? { name: name.trim() } : {}) }),
+    });
+  },
+
   async signup(name: string, email: string, role?: string): Promise<{ user: User; success: boolean }> {
     return fetchJson('/api/auth/signup', {
       method: 'POST',

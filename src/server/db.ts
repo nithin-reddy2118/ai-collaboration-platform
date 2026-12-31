@@ -1,5 +1,7 @@
 import fs from 'fs';
 import path from 'path';
+import os from 'os';
+import { createClient } from '@libsql/client';
 import type {
   User,
   ModelInfo,
@@ -1231,5 +1233,151 @@ export function saveDatabase(): void {
     fs.writeFileSync(DB_FILE, JSON.stringify(dbInstance, null, 2), 'utf-8');
   } catch (err) {
     console.error('Failed to persist database to disk:', err);
+  }
+}
+
+export type SqlParam = string | number | null;
+
+export interface AuthStore {
+  driver: 'turso' | 'local-sqlite';
+  execute(sql: string, args?: SqlParam[]): Promise<void>;
+  queryOne<T>(sql: string, args?: SqlParam[]): Promise<T | undefined>;
+  queryAll<T>(sql: string, args?: SqlParam[]): Promise<T[]>;
+  close(): Promise<void>;
+}
+
+const AUTH_SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS otp_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_otp_codes_email_used
+    ON otp_codes (email, used, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS login_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    email TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('OTP_SENT', 'LOGIN_SUCCESS', 'OTP_FAILED', 'OTP_EXPIRED')),
+    ip_address TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_login_logs_created_at
+    ON login_logs (created_at DESC)`,
+];
+
+function libsqlRowToObject<T>(columns: string[], row: Record<string, unknown>): T {
+  const result: Record<string, unknown> = {};
+  for (const col of columns) {
+    result[col] = row[col];
+  }
+  return result as T;
+}
+
+const AUTH_SQLITE_FILE = path.join(DATA_DIR, 'auth.sqlite');
+let authStorePromise: Promise<AuthStore> | null = null;
+let authStoreKey: string | null = null;
+
+async function createTursoStore(url: string, authToken: string): Promise<AuthStore> {
+  const client = createClient({ url, authToken });
+  for (const statement of AUTH_SCHEMA_STATEMENTS) {
+    await client.execute(statement);
+  }
+  return {
+    driver: 'turso',
+    async execute(sql: string, args: SqlParam[] = []): Promise<void> {
+      await client.execute({ sql, args });
+    },
+    async queryOne<T>(sql: string, args: SqlParam[] = []): Promise<T | undefined> {
+      const rs = await client.execute({ sql, args });
+      const first = rs.rows[0];
+      if (!first) return undefined;
+      return libsqlRowToObject<T>(rs.columns, first as unknown as Record<string, unknown>);
+    },
+    async queryAll<T>(sql: string, args: SqlParam[] = []): Promise<T[]> {
+      const rs = await client.execute({ sql, args });
+      return rs.rows.map((row) =>
+        libsqlRowToObject<T>(rs.columns, row as unknown as Record<string, unknown>)
+      );
+    },
+    async close(): Promise<void> {
+      client.close();
+    },
+  };
+}
+
+async function createLocalSqliteStore(dbPath: string): Promise<AuthStore> {
+  const { DatabaseSync } = await import('node:sqlite');
+  let resolvedPath = dbPath;
+
+  if (resolvedPath !== ':memory:') {
+    try {
+      const dir = path.dirname(resolvedPath);
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+    } catch {
+      resolvedPath = path.join(os.tmpdir(), 'ai-collab-auth.sqlite');
+    }
+  }
+
+  const sqliteDb = new DatabaseSync(resolvedPath);
+  for (const statement of AUTH_SCHEMA_STATEMENTS) {
+    sqliteDb.exec(statement);
+  }
+
+  return {
+    driver: 'local-sqlite',
+    async execute(sql: string, args: SqlParam[] = []): Promise<void> {
+      sqliteDb.prepare(sql).run(...args);
+    },
+    async queryOne<T>(sql: string, args: SqlParam[] = []): Promise<T | undefined> {
+      const row = sqliteDb.prepare(sql).get(...args);
+      return row ? ({ ...row } as T) : undefined;
+    },
+    async queryAll<T>(sql: string, args: SqlParam[] = []): Promise<T[]> {
+      const rows = sqliteDb.prepare(sql).all(...args);
+      return rows.map((row) => ({ ...row }) as T);
+    },
+    async close(): Promise<void> {
+      sqliteDb.close();
+    },
+  };
+}
+
+export async function getAuthStore(): Promise<AuthStore> {
+  const tursoUrl = process.env.TURSO_DATABASE_URL?.trim();
+  const tursoToken = process.env.TURSO_AUTH_TOKEN?.trim();
+  const nextKey = tursoUrl && tursoToken ? `turso:${tursoUrl}` : `local:${AUTH_SQLITE_FILE}`;
+
+  if (authStorePromise && authStoreKey === nextKey) {
+    return authStorePromise;
+  }
+
+  authStoreKey = nextKey;
+  authStorePromise = (
+    tursoUrl && tursoToken
+      ? createTursoStore(tursoUrl, tursoToken)
+      : createLocalSqliteStore(AUTH_SQLITE_FILE)
+  ).catch((err) => {
+    authStorePromise = null;
+    authStoreKey = null;
+    throw err;
+  });
+
+  return authStorePromise;
+}
+
+export async function closeAuthStore(): Promise<void> {
+  if (!authStorePromise) return;
+  try {
+    const store = await authStorePromise;
+    await store.close();
+  } finally {
+    authStorePromise = null;
+    authStoreKey = null;
   }
 }

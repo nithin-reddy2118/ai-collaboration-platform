@@ -373,6 +373,16 @@ export default function App() {
     }
   };
 
+  const handleRequestOtp = async (email: string) => {
+    return api.requestOtp(email);
+  };
+
+  const handleVerifyOtp = async (email: string, otp: string, name?: string) => {
+    const res = await api.verifyOtp(email, otp, name);
+    setCurrentUser(res.user);
+    setUsers((prev) => (prev.some((u) => u.id === res.user.id) ? prev : [...prev, res.user]));
+  };
+
   const handleSignupCustom = async (name: string, email: string) => {
     try {
       const res = await api.signup(name, email);
@@ -610,6 +620,8 @@ export default function App() {
         onSwitchUser={handleSwitchUser}
         onLoginCustom={handleLoginCustom}
         onSignupCustom={handleSignupCustom}
+        onRequestOtp={handleRequestOtp}
+        onVerifyOtp={handleVerifyOtp}
       />
 
       <CreateRoomModal
